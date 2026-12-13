@@ -1,0 +1,50 @@
+name: Adapter validation
+on:
+  push:
+    branches: [ci/headless-tunit]
+permissions:
+  contents: read
+jobs:
+  integration:
+    if: github.repository == 'miloszkukla/Avalonia.Headless.Integrations'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Check both modes and frameworks
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tfm in net10.0 net11.0; do
+            for isolation in PerTest PerAssembly; do
+              project=Avalonia.Headless.TUnit.$isolation.UnitTests
+              dotnet build "tests/$project" -c Release -p:AvsCurrentTargetFramework=$tfm
+              for args in '' '--reflection'; do
+                dotnet "tests/$project/bin/Release/$tfm/$project.dll" $args
+              done
+            done
+          done
+      - name: Pack
+        shell: bash
+        run: dotnet pack src/Avalonia.Headless.TUnit -c Release -p:Version=12.3.999-adapter.ci
+      - name: Publish and run Linux AOT smoke
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          project=Avalonia.Headless.TUnit.PerAssembly.UnitTests
+          dotnet publish "tests/$project" -c Release -p:AvsCurrentTargetFramework=net11.0 -r linux-x64 -p:PublishAot=true -p:TreatWarningsAsErrors=false -o "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/$project"
+
