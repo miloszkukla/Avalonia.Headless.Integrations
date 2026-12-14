@@ -1,0 +1,191 @@
+name: Adapter validation
+on:
+  push:
+    branches: [ci/headless-tunit]
+permissions:
+  contents: read
+jobs:
+  integration:
+    if: github.repository == 'miloszkukla/Avalonia.Headless.Integrations'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Check both modes and frameworks
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tfm in net10.0 net11.0; do
+            for isolation in PerTest PerAssembly; do
+              project=Avalonia.Headless.TUnit.$isolation.UnitTests
+              dotnet build "tests/$project" -c Release -p:AvsCurrentTargetFramework=$tfm
+              for args in '' '--reflection'; do
+                dotnet "tests/$project/bin/Release/$tfm/$project.dll" $args --output Detailed | tee "$RUNNER_TEMP/results"
+                passes=31
+                if [[ $isolation == PerTest ]]; then passes=35; fi
+                grep -Eq "succeeded: $passes([^0-9]|$)" "$RUNNER_TEMP/results"
+                grep -Eq "total: $((passes + 1))([^0-9]|$)" "$RUNNER_TEMP/results"
+                grep -Eq "failed: 0([^0-9]|$)" "$RUNNER_TEMP/results"
+                grep -Eq 'passed.* Should_Render_To_A_Compositor_Snapshot_Capture' "$RUNNER_TEMP/results"
+                grep -Eq 'passed.* Should_Click_Button_After_Explicit_RunJobs' "$RUNNER_TEMP/results"
+                grep -Eq 'passed.* Keyed_Test_Keeps_Global_Exclusion' "$RUNNER_TEMP/results"
+                grep -Eq 'passed.* Conflicting_Schedules_Are_Rejected' "$RUNNER_TEMP/results"
+                grep -Eq "skipped: 1([^0-9]|$)" "$RUNNER_TEMP/results"
+              done
+            done
+          done
+      - name: Pack
+        shell: bash
+        run: dotnet pack src/Avalonia.Headless.TUnit -c Release -p:Version=12.3.999-adapter.ci
+      - name: Publish and run both Linux Native AOT suites
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for isolation in PerTest PerAssembly; do
+            project=Avalonia.Headless.TUnit.$isolation.UnitTests
+            dir="$RUNNER_TEMP/$isolation"
+            dotnet publish "tests/$project" -c Release -p:AvsCurrentTargetFramework=net11.0 -r linux-x64 -p:PublishAot=true -p:TrimmerSingleWarn=false -o "$dir" 2>&1 | tee "$dir-publish.log"
+            if grep -Ei '(warning|error) IL[0-9]+' "$dir-publish.log"; then exit 1; fi
+            timeout 150 "$dir/$project" --output Detailed | tee "$dir/results"
+            passes=31
+            if [[ $isolation == PerTest ]]; then
+              passes=35
+              grep -q 'Another_Assembly_Can_Start_Only_After_The_Owner_Stops' "$dir/results"
+              grep -q 'Both_Attempts_Are_Disposed_Before_The_Next_Case' "$dir/results"
+              grep -q 'Retry_Preserves_The_Application_Until_Factory_Cleanup' "$dir/results"
+            fi
+            grep -Eq "succeeded: $passes([^0-9]|$)" "$dir/results"
+            grep -Eq "total: $((passes + 1))([^0-9]|$)" "$dir/results"
+            grep -Eq "failed: 0([^0-9]|$)" "$dir/results"
+            grep -Eq 'passed.* Should_Render_To_A_Compositor_Snapshot_Capture' "$dir/results"
+            grep -Eq 'passed.* Should_Click_Button_After_Explicit_RunJobs' "$dir/results"
+            grep -Eq 'passed.* Keyed_Test_Keeps_Global_Exclusion' "$dir/results"
+            grep -Eq 'passed.* Conflicting_Schedules_Are_Rejected' "$dir/results"
+            grep -Eq "skipped: 1([^0-9]|$)" "$dir/results"
+            for i in {1..20}; do
+              code=0
+              AVALONIA_HEADLESS_FAIL=exit timeout 15 "$dir/$project" --treenode-filter '/*/*/CleanupFixture/*' > "$dir/check.log" 2>&1 || code=$?
+              if [[ $code != 2 ]] || ! grep -q 'dispatcher stopped unexpectedly' "$dir/check.log" || ! grep -Eq 'succeeded: 1([^0-9]|$)' "$dir/check.log" || ! grep -Eq 'failed: 1([^0-9]|$)' "$dir/check.log"; then
+                cat "$dir/check.log"
+                exit 1
+              fi
+            done
+            echo "Verified 20/20 expected dispatcher failures with recovery under $isolation."
+          done
+      - name: Check prior application liveness over repeated transitions
+        if: always() && runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          project=Avalonia.Headless.TUnit.PerTest.UnitTests
+          for i in {1..15}; do
+            timeout 45 dotnet "tests/$project/bin/Release/net10.0/$project.dll" --reflection --treenode-filter '/*/*/IsolationTests/*' | tee "$RUNNER_TEMP/collection"
+            grep -Eq 'succeeded: 3([^0-9]|$)' "$RUNNER_TEMP/collection"
+          done
+          echo "Verified 15 fresh reflection processes."
+          mkdir -p "$RUNNER_TEMP/probe"
+          cd "$RUNNER_TEMP/probe"
+          cat > Liveness.csproj <<XML
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>net10.0</TargetFramework>
+              <OutputType>Exe</OutputType>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="TUnit" Version="1.92.1" />
+              <ProjectReference Include="$GITHUB_WORKSPACE/src/Avalonia.Headless.TUnit/Avalonia.Headless.TUnit.csproj" />
+            </ItemGroup>
+          </Project>
+          XML
+          cat > LifetimeStress.cs <<'CS'
+          using System;
+          using System.Threading.Tasks;
+          using System.Runtime.CompilerServices;
+          using Avalonia;
+          using Avalonia.Threading;
+          using Avalonia.Headless.TUnit;
+          namespace HeadlessDiagnostics;
+          [AvaloniaTest]
+          public class LifetimeStress
+          {
+              private static WeakReference<Application> _app;
+              private static WeakReference<Dispatcher> _dispatcher;
+              private static int _index;
+              [MethodImpl(MethodImplOptions.NoInlining)]
+              private static string Retained()
+              {
+                  GC.Collect();
+                  GC.WaitForPendingFinalizers();
+                  GC.Collect();
+                  return (_app.TryGetTarget(out _) ? "app" : "") + (_dispatcher.TryGetTarget(out _) ? "dispatcher" : "");
+              }
+              private static object _root;
+              [Test, Arguments(1), Arguments(2), Arguments(3)]
+              public void Cold(int ordinal)
+              {
+                  var control = Environment.GetEnvironmentVariable("PIN_TARGET");
+                  if (_app != null)
+                  {
+                      var observed = Retained();
+                      if (control == null ? observed != "" : !observed.Contains(control))
+                          throw new Exception($"GC before case {ordinal}, control '{control}', got '{observed}'");
+                      if (control != null)
+                      {
+                          Console.WriteLine($"Held {control}, observed {observed}");
+                          _root = null;
+                          if (Retained() != "") throw new Exception("Retained after releasing the control");
+                      }
+                  }
+                  _app = new(Application.Current);
+                  _dispatcher = new(Dispatcher.UIThread);
+                  _root = control switch { "app" => Application.Current, "dispatcher" => Dispatcher.UIThread, _ => null };
+                  GC.KeepAlive(_root);
+              }
+              [Test, Repeat(399)]
+              public async Task Lifetime()
+              {
+                  int index = ++_index;
+                  if (_app != null && Retained() is { Length: > 0 } name)
+                  {
+                      await Task.Delay(50);
+                      var after = Retained();
+                      Console.WriteLine($"LIFETIME #{index} initial={name} after50ms={after}");
+                      if (after.Length > 0)
+                      {
+                          await Task.Delay(950);
+                          if (Retained() is { Length: > 0 } still) throw new Exception($"retained {still} after 1s");
+                      }
+                  }
+                  _app = new(Application.Current);
+                  _dispatcher = new(Dispatcher.UIThread);
+              }
+          }
+          CS
+          dotnet build -c Release
+          for i in {1..15}; do
+            timeout 45 dotnet bin/Release/net10.0/Liveness.dll --reflection --treenode-filter '/*/*/LifetimeStress/Cold*' | tee cold.log
+            grep -Eq 'succeeded: 3([^0-9]|$)' cold.log
+          done
+          echo "Verified 15 independent cold-start probes with the default application."
+          for pin in app dispatcher; do
+            PIN_TARGET="$pin" timeout 45 dotnet bin/Release/net10.0/Liveness.dll --reflection --output Detailed --treenode-filter '/*/*/LifetimeStress/Cold*' | tee control.log
+            grep -Eq 'succeeded: 3([^0-9]|$)' control.log
+            echo "Observed and released the $pin control."
+          done
+          for args in '--reflection' ''; do
+            timeout 240 dotnet bin/Release/net10.0/Liveness.dll $args --output Detailed --treenode-filter '/*/*/LifetimeStress/Lifetime*' | tee "$RUNNER_TEMP/long"
+            grep -Eq 'succeeded: 400([^0-9]|$)' "$RUNNER_TEMP/long"
+          done
