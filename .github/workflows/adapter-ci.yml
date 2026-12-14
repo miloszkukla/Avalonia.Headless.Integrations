@@ -1,0 +1,86 @@
+name: Adapter diagnostics
+on:
+  push:
+    branches: [ci/headless-tunit]
+permissions:
+  contents: read
+jobs:
+  integration:
+    if: github.repository == 'miloszkukla/Avalonia.Headless.Integrations'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Linux PerTest Native AOT
+        shell: bash
+        run: |
+          set -euo pipefail
+          project=Avalonia.Headless.TUnit.PerTest.UnitTests
+          dotnet publish "tests/$project" -c Release -p:AvsCurrentTargetFramework=net11.0 -r linux-x64 -p:PublishAot=true -p:TreatWarningsAsErrors=false -o "$RUNNER_TEMP/pertest"
+          timeout 160 "$RUNNER_TEMP/pertest/$project" --output Detailed
+      - name: Check prior application liveness over repeated transitions
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          project=Avalonia.Headless.TUnit.PerTest.UnitTests
+          cat > "tests/$project/LifetimeStress.cs" <<'CS'
+          using System;
+          using System.Threading.Tasks;
+          using System.Runtime.CompilerServices;
+          using Avalonia;
+          using Avalonia.Threading;
+          namespace HeadlessDiagnostics;
+          public class LifetimeStress
+          {
+              private static WeakReference<Application> _app;
+              private static WeakReference<Dispatcher> _dispatcher;
+              private static int _index;
+              [MethodImpl(MethodImplOptions.NoInlining)]
+              private static string Retained()
+              {
+                  GC.Collect();
+                  GC.WaitForPendingFinalizers();
+                  GC.Collect();
+                  return (_app.TryGetTarget(out _) ? "app" : "") + (_dispatcher.TryGetTarget(out _) ? "dispatcher" : "");
+              }
+              [Test, Repeat(199)]
+              public async Task Lifetime()
+              {
+                  int index = ++_index;
+                  if (_app != null && Retained() is { Length: > 0 } name)
+                  {
+                      await Task.Delay(50);
+                      var after = Retained();
+                      Console.WriteLine($"LIFETIME #{index} initial={name} after50ms={after}");
+                      if (after.Length > 0)
+                      {
+                          await Task.Delay(950);
+                          if (Retained() is { Length: > 0 } still) throw new Exception($"retained {still} after 1s");
+                      }
+                  }
+                  _app = new(Application.Current);
+                  _dispatcher = new(Dispatcher.UIThread);
+              }
+          }
+          CS
+          dotnet build "tests/$project" -c Release
+          for i in {1..12}; do
+            timeout 45 dotnet "tests/$project/bin/Release/net10.0/$project.dll" --reflection --treenode-filter '/*/*/IsolationTests/*'
+          done
+          for args in '--reflection' ''; do
+            timeout 240 dotnet "tests/$project/bin/Release/net10.0/$project.dll" $args --output Detailed --treenode-filter '/*/*/LifetimeStress/*'
+          done
+
