@@ -1,0 +1,131 @@
+name: Adapter validation
+on:
+  push:
+    branches: [ci/headless-tunit]
+permissions:
+  contents: read
+jobs:
+  integration:
+    if: github.repository == 'miloszkukla/Avalonia.Headless.Integrations'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+      - name: Check both modes and frameworks
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tfm in net10.0 net11.0; do
+            for isolation in PerTest PerAssembly; do
+              project=Avalonia.Headless.TUnit.$isolation.UnitTests
+              dotnet build "tests/$project" -c Release -p:AvsCurrentTargetFramework=$tfm
+              for args in '' '--reflection'; do
+                dotnet "tests/$project/bin/Release/$tfm/$project.dll" $args --output Detailed | tee "$RUNNER_TEMP/results"
+                passes=19
+                if [[ $isolation == PerTest ]]; then passes=23; fi
+                grep -Eq "succeeded: $passes([^0-9]|$)" "$RUNNER_TEMP/results"
+                grep -Eq "skipped: 1([^0-9]|$)" "$RUNNER_TEMP/results"
+              done
+            done
+          done
+      - name: Pack
+        shell: bash
+        run: dotnet pack src/Avalonia.Headless.TUnit -c Release -p:Version=12.3.999-adapter.ci
+      - name: Publish and run both Linux Native AOT suites
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for isolation in PerTest PerAssembly; do
+            project=Avalonia.Headless.TUnit.$isolation.UnitTests
+            dir="$RUNNER_TEMP/$isolation"
+            dotnet publish "tests/$project" -c Release -p:AvsCurrentTargetFramework=net11.0 -r linux-x64 -p:PublishAot=true -p:TreatWarningsAsErrors=false -o "$dir"
+            timeout 150 "$dir/$project" --output Detailed | tee "$dir/results"
+            passes=19
+            if [[ $isolation == PerTest ]]; then
+              passes=23
+              grep -q 'Another_Assembly_Can_Start_Only_After_The_Owner_Stops' "$dir/results"
+              grep -q 'Both_Attempts_Are_Disposed_Before_The_Next_Case' "$dir/results"
+              grep -q 'Retry_Preserves_The_Application_Until_Factory_Cleanup' "$dir/results"
+            fi
+            grep -Eq "succeeded: $passes([^0-9]|$)" "$dir/results"
+            grep -Eq "skipped: 1([^0-9]|$)" "$dir/results"
+            for i in {1..20}; do
+              code=0
+              AVALONIA_HEADLESS_FAIL=exit timeout 15 "$dir/$project" --treenode-filter '/*/*/CleanupFixture/*' > "$dir/check.log" 2>&1 || code=$?
+              if [[ $code != 2 ]] || ! grep -q 'dispatcher stopped unexpectedly' "$dir/check.log" || ! grep -Eq 'succeeded: 1([^0-9]|$)' "$dir/check.log" || ! grep -Eq 'failed: 1([^0-9]|$)' "$dir/check.log"; then
+                cat "$dir/check.log"
+                exit 1
+              fi
+            done
+            echo "Verified 20/20 expected dispatcher failures with recovery under $isolation."
+          done
+      - name: Check prior application liveness over repeated transitions
+        if: always() && runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          project=Avalonia.Headless.TUnit.PerTest.UnitTests
+          for i in {1..15}; do
+            timeout 45 dotnet "tests/$project/bin/Release/net10.0/$project.dll" --reflection --treenode-filter '/*/*/IsolationTests/*' | tee "$RUNNER_TEMP/collection"
+            grep -Eq 'succeeded: 3([^0-9]|$)' "$RUNNER_TEMP/collection"
+          done
+          echo "Verified 15 fresh reflection processes."
+          cat > "tests/$project/LifetimeStress.cs" <<'CS'
+          using System;
+          using System.Threading.Tasks;
+          using System.Runtime.CompilerServices;
+          using Avalonia;
+          using Avalonia.Threading;
+          namespace HeadlessDiagnostics;
+          public class LifetimeStress
+          {
+              private static WeakReference<Application> _app;
+              private static WeakReference<Dispatcher> _dispatcher;
+              private static int _index;
+              [MethodImpl(MethodImplOptions.NoInlining)]
+              private static string Retained()
+              {
+                  GC.Collect();
+                  GC.WaitForPendingFinalizers();
+                  GC.Collect();
+                  return (_app.TryGetTarget(out _) ? "app" : "") + (_dispatcher.TryGetTarget(out _) ? "dispatcher" : "");
+              }
+              [Test, Repeat(399)]
+              public async Task Lifetime()
+              {
+                  int index = ++_index;
+                  if (_app != null && Retained() is { Length: > 0 } name)
+                  {
+                      await Task.Delay(50);
+                      var after = Retained();
+                      Console.WriteLine($"LIFETIME #{index} initial={name} after50ms={after}");
+                      if (after.Length > 0)
+                      {
+                          await Task.Delay(950);
+                          if (Retained() is { Length: > 0 } still) throw new Exception($"retained {still} after 1s");
+                      }
+                  }
+                  _app = new(Application.Current);
+                  _dispatcher = new(Dispatcher.UIThread);
+              }
+          }
+          CS
+          dotnet build "tests/$project" -c Release
+          for args in '--reflection' ''; do
+            timeout 240 dotnet "tests/$project/bin/Release/net10.0/$project.dll" $args --output Detailed --treenode-filter '/*/*/LifetimeStress/*' | tee "$RUNNER_TEMP/long"
+            grep -Eq 'succeeded: 400([^0-9]|$)' "$RUNNER_TEMP/long"
+          done
+
